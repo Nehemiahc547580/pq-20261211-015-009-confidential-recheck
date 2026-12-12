@@ -1,7 +1,6 @@
 import {randomBytes} from 'node:crypto';
 import {must, openSlot, group, slot} from '../station/availability.js';
 import {findStation, occupations, span} from '../station/timetable.js';
-
 export {arrivalLead} from '../station/timing.js';
 
 export function observed(ticket, now) {
@@ -52,7 +51,6 @@ export function present(ticket, now) {
   };
   return result;
 }
-
 export function history(ticket) {
   return ticket.events.map(event => {
     const spec = slot(event.slot);

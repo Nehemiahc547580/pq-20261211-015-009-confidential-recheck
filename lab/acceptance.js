@@ -26,16 +26,22 @@ async function visit(variant) {
     const happened = await walk(page, logger, origin);
     const buckets = phases(happened.requests);
     assert.deepEqual(errors, []);
-    for (const category of ['capacity', 'ticket', 'queue', 'history']) assert.equal(buckets.entry[category], undefined);
+    for (const category of ['capacity', 'ticket', 'queue', 'history', 'review']) assert.equal(buckets.entry[category], undefined);
     assert.ok(happened.requests.filter(row => row.phase === 'choice' && row.category === 'capacity')
       .every(row => row.path === '/api/slots/grove'));
+    if (variant === 'split') {
+      const wire = buckets.entry.script.wire;
+      assert.ok(wire < 10500, '拆包首屏脚本传输 ' + wire + ' 字节');
+    }
+    assert.ok(happened.requests.some(row => row.phase === 'review' && row.category === 'review'));
     assert.ok(happened.requests.find(row => row.phase === 'history' && row.category === 'history' && row.status === 200));
     assert.equal(happened.end.display.viewport, happened.end.display.content);
     const layout = stability(happened.end.display.layout);
     assert.ok(layout <= .1);
     if (variant === 'split') {
       for (const [feature, phase] of [['calendar', 'alternatives'], ['suggestions', 'alternatives'], ['ticket', 'booking'], ['staff', 'shift'],
-        ['report', 'summary'], ['history', 'history']]) {
+        ['assist', 'shift'], ['report', 'summary'], ['history', 'history'],
+        ['review', 'review'], ['reviewslots', 'review'], ['reviewdesk', 'review']]) {
         const content = manifest.split.find(item => item.sources.includes('web/' + feature + '.js'));
         assert.ok(content?.url.startsWith('chunks/'));
         assert.ok(happened.requests.some(row => row.path === '/' + content.url && row.phase === phase), feature);
@@ -55,6 +61,8 @@ try {
   const split = await visit('split');
   assert.deepEqual(split.outcome, single.outcome);
   assert.ok(split.buckets.entry.script.wire < single.buckets.entry.script.wire * .7);
+  assert.ok(split.buckets.entry.script.wire < 10500);
+  for (const category of ['review', 'ticket', 'capacity', 'queue']) assert.equal(split.buckets.entry[category], undefined);
   const output = {chromium: browser.version(), standard, single, split};
   if (process.env.VISIT_REPORT) {
     const where = resolve(process.env.VISIT_REPORT);

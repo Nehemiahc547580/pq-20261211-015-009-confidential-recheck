@@ -6,16 +6,19 @@ const groups = [
 ];
 
 function line(row, site, send, command, disabled) {
-  const entry = el('li', {}, h(3, '排队号 ' + row.number), p(row.label + ' · ' + row.slot));
+  const entry = el('li', {}, h(3, '排队号 ' + row.number),
+    el('p', {}, row.label + ' · ' + row.slot, row.review ? el('span', {class: 'muted'}, ' · 复核续办') : ''));
   if (command) {
-    entry.append(group(button(command === 'call' ? '叫号' : '确认办结', () => send(command, {
+    const action = row.review ? 'review-' + command : command;
+    const tag = (row.review ? 'review-' : '') + command;
+    entry.append(group(button(command === 'call' ? '叫号' : '确认办结', () => send(action, {
       station: site, key: row.key, revision: row.revision,
-    }), {disabled, ['data-' + command]: row.number})));
+    }), {disabled, ['data-' + tag]: row.number})));
   }
   return entry;
 }
 
-export async function staff(host, sites, scope, changed, openReport, assist) {
+export async function staff(host, sites, scope, changed, openReport, assist, openReviewDesk) {
   const picker = el('select', {name: 'staff-site'}, ...sites.map(item => option(item.id, item.name)));
   const now = el('input', {name: 'minute', type: 'time', required: true});
   const queues = el('div', {'aria-live': 'polite'});
@@ -24,7 +27,8 @@ export async function staff(host, sites, scope, changed, openReport, assist) {
   host.replaceChildren(h(2, '现场工作台'), p('本机合成演示'),
     panel(el('label', {}, '当前服务点', picker), clock, group(button('刷新现场队列', reload, {class: 'alt'}),
       button('协助签到', () => assist(sites.find(item => item.id === picker.value)), {'data-assist': true, class: 'alt'}),
-      button('班次小结', () => openReport(sites.find(item => item.id === picker.value)), {'data-report': true, class: 'alt'}))),
+      button('班次小结', () => openReport(sites.find(item => item.id === picker.value)), {'data-report': true, class: 'alt'}),
+      button('复核凭证工作台', () => openReviewDesk(), {'data-review-desk': true, class: 'alt'}))),
     queues);
   let local;
   picker.addEventListener('change', reload);

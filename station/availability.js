@@ -35,11 +35,30 @@ export function minute(value, label = '时刻') {
   return value;
 }
 
-export function quote(spec, bookings, now, role) {
-  const taken = bookings.filter(item => item.slot === spec.id &&
-    !['cancelled', 'expired'].includes(item.stage) && !(item.stage === 'booked' && now > spec.end)).length;
-  const reasons = spec.start <= now ? 'closed' : !spec.group.includes(role) ? 'role' :
-    taken >= spec.limit ? 'full' : null;
+const openReasons = {
+  closed: '该班已经开始，无法继续约位', role: '此服务班次不适用这个岗位',
+  full: '这个班次已满，原安排仍有效',
+};
+
+/*
+ * Every hall shift carries one review-only seat above its base limit.  The two
+ * pools share the same physical seats, so a shift is full only when the total
+ * reaches limit + 1 or when the ordinary pool alone reaches limit.  Counting
+ * the pools separately (instead of reserving one fixed seat) keeps both
+ * "2 ordinary + 1 review" and "1 ordinary + 2 review" reachable in any order.
+ */
+export function quote(spec, bookings, now, role, mode = 'ordinary') {
+  const live = bookings.filter(item => item.slot === spec.id &&
+    !['cancelled', 'expired', 'void'].includes(item.stage) &&
+    !(item.stage === 'booked' && now > spec.end));
+  const ordinary = live.filter(item => !item.review).length;
+  const total = live.length;
+  const surge = spec.station === 'hall' ? 1 : 0;
+  let reasons = null;
+  if (spec.start <= now) reasons = 'closed';
+  else if (!spec.group.includes(role)) reasons = 'role';
+  else if (mode === 'review') reasons = total >= spec.limit + surge ? 'full' : null;
+  else if (ordinary >= spec.limit || total >= spec.limit + surge) reasons = 'full';
   return {id: spec.id, label: span(spec), starts: spec.start, ends: spec.end,
     canBook: reasons === null, reason: reasons};
 }
@@ -47,10 +66,15 @@ export function quote(spec, bookings, now, role) {
 export function openSlot(id, role, bookings, now) {
   const spec = slot(id);
   const current = quote(spec, bookings, now, group(role));
-  must(current.canBook, current.reason, {
-    closed: '该班已经开始，无法继续约位', role: '此服务班次不适用这个岗位',
-    full: '这个班次已满，原安排仍有效',
-  }[current.reason]);
+  must(current.canBook, current.reason, openReasons[current.reason]);
+  return spec;
+}
+
+export function openReviewSlot(id, role, bookings, now) {
+  const spec = slot(id);
+  must(spec.station === 'hall', 'wrong_station', '复核凭证只可在白沙服务点选班');
+  const current = quote(spec, bookings, now, group(role), 'review');
+  must(current.canBook, current.reason, openReasons[current.reason]);
   return spec;
 }
 

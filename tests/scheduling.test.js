@@ -231,3 +231,202 @@ test('an existing receipt is independent of a later change, even after the targe
   assert.equal(report.events[0].kind, 'move');
   assert.equal(report.events[0].at, 420);
 });
+
+function servedAt(desk, task, slot = 'grove-a', role = 'rider', station = 'grove', at = 449) {
+  const booked = task.book(slot, role);
+  task.advance(at);
+  const arrived = task.stage('arrive', booked, station);
+  const called = task.stage('call', arrived, station);
+  return task.stage('finish', called, station);
+}
+
+test('review passes can only be issued from a settled mobile visit and never surface on the source ticket', t => {
+  const desk = local(t);
+  const task = operations(desk);
+  const open = task.book('grove-a', 'rider');
+  assert.throws(() => task.review('review-issue', {key: open.key}), {code: 'not_served'});
+  task.advance(449);
+  const arrived = task.stage('arrive', open);
+  assert.throws(() => task.review('review-issue', {key: open.key}), {code: 'not_served'});
+  const called = task.stage('call', arrived);
+  const served = task.stage('finish', called);
+  const pass = task.review('review-issue', {key: served.key});
+  assert.match(pass.key, /^[a-f0-9]{16}$/u);
+  assert.notEqual(pass.key, served.key);
+  assert.equal(pass.state, 'issued');
+  assert.equal(pass.role, 'rider');
+  assert.equal(pass.place.id, 'hall');
+  const source = desk.read(served.key);
+  assert.ok(!JSON.stringify(source).includes(pass.key));
+  assert.ok(!JSON.stringify(desk.history(served.key)).includes(pass.key));
+  assert.ok(!JSON.stringify(desk.brief('grove', 'grove-a', null, null)).includes(pass.key));
+  assert.ok(!JSON.stringify(desk.register('grove')).includes(pass.key));
+  const before = desk.review(pass.key);
+  assert.ok(!Object.hasOwn(before, 'source'));
+  assert.equal(desk.review(pass.key).state, 'issued');
+});
+
+test('a fixed-point visit or an unsettled record cannot mint a confidential review pass', t => {
+  const desk = local(t);
+  const task = operations(desk);
+  const fixed = task.book('hall-a', 'parcel');
+  task.advance(500);
+  const arrived = task.stage('arrive', fixed, 'hall');
+  const called = task.stage('call', arrived, 'hall');
+  const served = task.stage('finish', called, 'hall');
+  assert.throws(() => task.review('review-issue', {key: served.key}), {code: 'wrong_station'});
+  const second = task.book('river-b', 'parcel');
+  task.advance(540);
+  const finished = task.stage('finish', task.stage('call', task.stage('arrive', second, 'river'), 'river'), 'river');
+  assert.equal(finished.state, 'served');
+  const pass = task.review('review-issue', {key: finished.key});
+  assert.equal(pass.place.id, 'hall');
+  assert.equal(pass.role, 'parcel');
+  assert.ok(!JSON.stringify(desk.read(finished.key)).includes(pass.key));
+});
+
+test('only one valid review pass exists per settled source and void reissue carries the seat in the same step', t => {
+  const desk = local(t);
+  const task = operations(desk);
+  const served = servedAt(desk, task);
+  const first = task.review('review-issue', {key: served.key});
+  assert.throws(() => task.review('review-issue', {key: served.key}), {code: 'review_exists'});
+  assert.throws(() => task.review('review-issue', {key: first.key}), {code: 'not_found', status: 404});
+  const booked = task.review('review-book', {key: first.key, revision: first.revision, slot: 'hall-c'});
+  assert.equal(booked.slot, 'hall-c');
+  assert.equal(booked.state, 'booked');
+  const replaced = task.review('review-revoke', {key: first.key});
+  const old = desk.review(first.key);
+  assert.equal(old.state, 'void');
+  assert.equal(replaced.key, replaced.code);
+  assert.notEqual(replaced.key, first.key);
+  assert.equal(replaced.slot, 'hall-c');
+  assert.equal(replaced.state, 'booked');
+  assert.equal(desk.register('hall').slots.find(row => row.id === 'hall-c').booked, 1);
+  assert.throws(() => task.review('review-book', {key: first.key, revision: 1, slot: 'hall-b'}),
+    {code: 'already_arrived'});
+  const again = task.review('review-revoke', {key: replaced.key});
+  assert.equal(desk.review(replaced.key).state, 'void');
+  assert.equal(again.slot, 'hall-c');
+  assert.equal(desk.register('hall').slots.find(row => row.id === 'hall-c').booked, 1);
+  task.review('review-cancel', {key: again.key, revision: 0});
+  assert.equal(desk.register('hall').slots.find(row => row.id === 'hall-c').booked, 0);
+});
+
+function harvested(desk, task) {
+  const first = task.book('grove-a', 'rider');
+  task.advance(449);
+  const a = task.stage('finish', task.stage('call', task.stage('arrive', first)));
+  const passA = task.review('review-issue', {key: a.key});
+  const second = task.book('river-a', 'driver');
+  task.advance(509);
+  const b = task.stage('finish', task.stage('call', task.stage('arrive', second, 'river'), 'river'), 'river');
+  const passB = task.review('review-issue', {key: b.key});
+  return {passA, passB};
+}
+
+test('hall seats merge the ordinary pool with one review-only place in either arrival order', t => {
+  const desk = local(t);
+  const task = operations(desk);
+  const {passA} = harvested(desk, task);
+  const second = task.book('hall-c', 'parcel');
+  task.book('hall-c', 'parcel');
+  const review = task.review('review-book', {key: passA.key, revision: 0, slot: 'hall-c'});
+  assert.equal(review.state, 'booked');
+  const seated = desk.register('hall').slots.find(row => row.id === 'hall-c');
+  assert.equal(seated.booked, 3);
+  assert.equal(seated.available, 0);
+  assert.throws(() => task.book('hall-c', 'parcel'), {code: 'full'});
+
+  const desk2 = local(t);
+  const task2 = operations(desk2);
+  const {passA: passSecond, passB} = harvested(desk2, task2);
+  task2.book('hall-d', 'rider');
+  task2.review('review-book', {key: passSecond.key, revision: 0, slot: 'hall-d'});
+  task2.review('review-book', {key: passB.key, revision: 0, slot: 'hall-d'});
+  const seated2 = desk2.register('hall').slots.find(row => row.id === 'hall-d');
+  assert.equal(seated2.booked, 3);
+  assert.equal(seated2.available, 0);
+  assert.throws(() => task2.book('hall-d', 'rider'), {code: 'full'});
+});
+
+test('a third ordinary booking is refused before the surge while a later legal review still lands', t => {
+  const desk = local(t);
+  const task = operations(desk);
+  const {passA, passB} = harvested(desk, task);
+  task.book('hall-c', 'parcel');
+  task.book('hall-c', 'parcel');
+  assert.equal(desk.register('hall').slots.find(row => row.id === 'hall-c').available, 0);
+  assert.throws(() => task.book('hall-c', 'parcel'), {code: 'full'});
+  assert.throws(() => task.book('hall-c', 'driver'), {code: 'full'});
+  const seated = task.review('review-book', {key: passA.key, revision: 0, slot: 'hall-c'});
+  assert.equal(seated.slot, 'hall-c');
+  assert.equal(desk.register('hall').slots.find(row => row.id === 'hall-c').available, 0);
+  task.review('review-cancel', {key: seated.key, revision: 1});
+  assert.equal(desk.register('hall').slots.find(row => row.id === 'hall-c').available, 0);
+  task.review('review-book', {key: passB.key, revision: 0, slot: 'hall-c'});
+  assert.equal(desk.register('hall').slots.find(row => row.id === 'hall-c').available, 0);
+  // The canceled pass is back to issued and may claim another still-legal hall shift.
+  const elsewhere = task.review('review-book', {key: passA.key, revision: 1, slot: 'hall-d'});
+  assert.equal(elsewhere.slot, 'hall-d');
+});
+
+test('review sign-in keeps an ordinary increment and green-lane call order without code leakage', t => {
+  const desk = local(t);
+  const task = operations(desk);
+  const {passA} = harvested(desk, task);
+  const first = task.book('hall-c', 'parcel');
+  const second = task.book('hall-c', 'parcel');
+  task.review('review-book', {key: passA.key, revision: 0, slot: 'hall-c'});
+  task.advance(531);
+  const firstIn = task.stage('arrive', first, 'hall');
+  assert.equal(firstIn.number, 1);
+  const secondIn = task.stage('arrive', second, 'hall');
+  assert.equal(secondIn.number, 2);
+  const passIn = task.review('review-arrive', {key: passA.key, revision: 1, station: 'hall'});
+  assert.equal(passIn.number, 3);
+  assert.deepEqual(desk.door('hall').waiting.map(row => row.number), [1, 3, 2]);
+  const called = task.stage('call', firstIn, 'hall');
+  task.stage('finish', called, 'hall');
+  assert.throws(() => task.stage('call', secondIn, 'hall'), {code: 'queue_order'});
+  assert.throws(() => task.stage('call', passIn, 'hall'), {code: 'not_found', status: 404});
+  const green = task.review('review-call', {key: passA.key, revision: 2, station: 'hall'});
+  assert.equal(green.state, 'called');
+  task.review('review-finish', {key: passA.key, revision: 3, station: 'hall'});
+  assert.equal(desk.review(passA.key).state, 'served');
+  const brief = desk.brief('hall', 'hall-c', null, null);
+  assert.ok(!JSON.stringify(brief).includes(passA.key));
+  assert.ok(!JSON.stringify(desk.register('hall')).includes(passA.key));
+  assert.equal(desk.register('hall').slots.find(row => row.id === 'hall-c').available, 0);
+});
+
+test('two ordinary plus a second review can never exceed the merged three-place ceiling', t => {
+  const desk = local(t);
+  const task = operations(desk);
+  const {passA, passB} = harvested(desk, task);
+  task.book('hall-c', 'parcel');
+  task.book('hall-c', 'parcel');
+  task.review('review-book', {key: passA.key, revision: 0, slot: 'hall-c'});
+  assert.throws(() => task.review('review-book', {key: passB.key, revision: 0, slot: 'hall-c'}),
+    {code: 'full'});
+  assert.throws(() => task.book('hall-c', 'parcel'), {code: 'full'});
+  assert.equal(desk.register('hall').slots.find(row => row.id === 'hall-c').available, 0);
+});
+
+test('voiding a pass whose seat already started leaves the successor unseated instead of stealing a new seat', t => {
+  const desk = local(t);
+  const task = operations(desk);
+  const {passA} = harvested(desk, task);
+  task.review('review-book', {key: passA.key, revision: 0, slot: 'hall-c'});
+  task.advance(541);
+  const replaced = task.review('review-revoke', {key: passA.key});
+  assert.equal(replaced.state, 'issued');
+  assert.equal(replaced.slot, null);
+  assert.equal(desk.register('hall').slots.find(row => row.id === 'hall-c').booked, 0);
+  const later = task.review('review-book', {key: replaced.key, revision: 0, slot: 'hall-d'});
+  assert.equal(later.slot, 'hall-d');
+  assert.throws(() => task.review('review-move', {key: replaced.key, revision: 1, slot: 'grove-a'}),
+    {code: 'wrong_station'});
+  assert.throws(() => task.review('review-move', {key: replaced.key, revision: 1, slot: 'hall-c'}),
+    {code: 'closed'});
+});

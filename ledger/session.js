@@ -6,6 +6,13 @@ import {enter, queue} from '../reservations/door.js';
 import {register, brief} from '../station/report.js';
 import {alternatives} from '../station/suggest.js';
 import {arrival, printable} from '../reservations/pass.js';
+import {
+  arrivalView, change as reviewChange, enter as reviewEnter, findReview, issue, presentReview, printable as reviewPrint,
+  reviewHistory, reviewWindows, revoke,
+} from '../reservations/review.js';
+
+const reviewActions = ['review-issue', 'review-revoke', 'review-book', 'review-move', 'review-cancel',
+  'review-arrive', 'review-call', 'review-finish'];
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
@@ -35,10 +42,32 @@ export function visits(path) {
   const save = db.prepare('INSERT INTO messages VALUES (?,?,?)');
   const tickets = () => all.all().map(parse);
 
-  function ticket(key) {
+  function record(key) {
     const row = find.get(tracking(key));
-    must(row, 'not_found', '查不到这个预约代码', 404);
-    return parse(row);
+    const stored = row && parse(row);
+    must(stored && !stored.review, 'not_found', '查不到这个预约代码', 404);
+    return stored;
+  }
+
+  function apply(command, input, active, records) {
+    if (command === 'book') return booking(input, records, active);
+    if (command === 'move' || command === 'cancel') {
+      return change(record(input.key), command, input, records, active);
+    }
+    if (['arrive', 'call', 'finish'].includes(command)) {
+      return enter(record(input.key), command, input, records, active);
+    }
+    if (command === 'review-issue') {
+      return issue(record(input.key), records, active);
+    }
+    if (command === 'review-revoke') {
+      return revoke(findReview(input.key, records), records, active);
+    }
+    const pass = findReview(input.key, records);
+    if (['review-arrive', 'review-call', 'review-finish'].includes(command)) {
+      return reviewEnter(pass, command, input, records, active);
+    }
+    return reviewChange(pass, command, input, records, active);
   }
 
   function submit(command, id, input) {
@@ -60,16 +89,20 @@ export function visits(path) {
         must(next > active, 'clock_reverse', '演示时间只能向后推进');
         moveClock.run(next);
       } else {
-        const all = tickets();
-        let record;
-        if (command === 'book') record = booking(input, all, active);
-        else if (command === 'move' || command === 'cancel') record = change(ticket(input.key), command, input, all, active);
-        else {
-          must(['arrive', 'call', 'finish'].includes(command), 'missing_action', '没有这样的操作', 404);
-          record = enter(ticket(input.key), command, input, all, active);
+        must(reviewActions.includes(command) || ['book', 'move', 'cancel', 'arrive', 'call', 'finish'].includes(command),
+          'missing_action', '没有这样的操作', 404);
+        const records = tickets();
+        const outcome = apply(command, input, active, records);
+        let result = outcome;
+        if (command === 'review-revoke') {
+          append.run(outcome.old.key, JSON.stringify(outcome.old));
+          append.run(outcome.replacement.key, JSON.stringify(outcome.replacement));
+          result = presentReview(outcome.replacement, active);
+        } else {
+          append.run(outcome.key, JSON.stringify(outcome));
+          result = outcome.review ? presentReview(outcome, active) : present(outcome, active);
         }
-        append.run(record.key, JSON.stringify(record));
-        page = present(record, active);
+        page = result;
       }
       const result = {operation: command, now: now(), ticket: page};
       save.run(id, intent, JSON.stringify(result));
@@ -81,23 +114,42 @@ export function visits(path) {
     }
   }
 
+  function passView(key) {
+    const stored = findReview(key, tickets());
+    return {ticket: presentReview(stored, now()), history: reviewHistory(stored)};
+  }
+
   return {
     submit,
     board: () => board(now()),
     options: (id, search) => showOptions(id, search, tickets(), now()),
-    read: key => present(ticket(key), now()),
-    history: key => history(ticket(key)),
+    read: key => present(record(key), now()),
+    history: key => history(record(key)),
     door: id => queue(id, tickets(), now()),
     register: id => ({now: now(), slots: register(id, tickets(), now())}),
     brief: (id, target, from, through) => brief(id, target, tickets(), now(), from, through),
     alternatives: request => alternatives(tickets(), now(), request),
     arrival: key => {
-      const record = present(ticket(key), now());
-      return {ticket: record, arrival: arrival(record, queue(record.place.id, tickets(), record.now))};
+      const stored = record(key);
+      const view = present(stored, now());
+      return {ticket: view, arrival: arrival(view, queue(view.place.id, tickets(), view.now))};
     },
     printable: key => {
-      const record = ticket(key);
-      return printable(present(record, now()), history(record));
+      const stored = record(key);
+      return printable(present(stored, now()), history(stored));
+    },
+    review: key => presentReview(findReview(key, tickets()), now()),
+    reviewHistory: key => reviewHistory(findReview(key, tickets())),
+    reviewWindows: (key, search) => reviewWindows(findReview(key, tickets()), search, tickets(), now()),
+    reviewArrival: key => {
+      const stored = findReview(key, tickets());
+      const view = presentReview(stored, now());
+      const rows = queue('hall', tickets(), view.now);
+      return {ticket: view, arrival: arrivalView(stored, rows.waiting, rows.active, view.now)};
+    },
+    reviewPrintable: key => {
+      const stored = findReview(key, tickets());
+      return reviewPrint(stored, now());
     },
     close: () => db.close(),
   };

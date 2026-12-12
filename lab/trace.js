@@ -8,6 +8,7 @@ export const standard = {
 
 export function kind(path) {
   if (path.startsWith('/api/slots/') || path === '/api/alternatives') return 'capacity';
+  if (path.startsWith('/api/review/')) return 'review';
   if (path.endsWith('/history')) return 'history';
   if (path.startsWith('/api/ticket/')) return 'ticket';
   if (path.startsWith('/api/desk/')) return 'queue';

@@ -12,11 +12,21 @@ export function register(location, tickets, now) {
   station(location);
   return slots.filter(window => window.station === location).map(window => {
     const tally = Object.fromEntries(states.map(field => [field, 0]));
-    for (const ticket of tickets) if (ticket.slot === window.id) tally[observed(ticket, now)]++;
+    let used = 0;
+    let ordinary = 0;
+    for (const ticket of tickets) if (ticket.slot === window.id) {
+      const state = observed(ticket, now);
+      if (state === 'void') continue;
+      tally[state]++;
+      if (!ticket.review) ordinary++;
+      if (!['cancelled', 'expired'].includes(state)) used++;
+    }
+    const surge = window.station === 'hall' ? 1 : 0;
     return {
       id: window.id, label: span(window), start: window.start, end: window.end, capacity: window.limit,
       isOpen: window.start > now, ...tally,
-      available: window.start <= now ? 0 : window.limit - tally.booked - tally.queued - tally.called - tally.served,
+      available: window.start <= now ? 0
+        : Math.max(0, Math.min(window.limit - ordinary, window.limit + surge - used)),
     };
   });
 }
@@ -34,8 +44,13 @@ export function brief(place, target, tickets, now, from, through) {
   const lower = from === null ? 0 : minute(from, '开始');
   const upper = through === null ? now : minute(through, '结束');
   must(lower <= upper && upper <= now, 'invalid_scope', '请选择已经经过的有效办理时间范围', 422);
-  const actions = tickets.flatMap(ticket => ticket.events.flatMap(step => event(ticket, step)));
-  const events = actions.filter(step => step.slot === slotInfo.id && step.at >= lower && step.at <= upper)
+  const visible = tickets.filter(ticket => !ticket.review);
+  const actions = visible.flatMap(ticket => ticket.events.flatMap(step => event(ticket, step)));
+  const reviewAttendance = tickets.filter(ticket => ticket.review)
+    .flatMap(ticket => ticket.events.filter(step => ['arrive', 'call', 'finish'].includes(step.kind))
+      .map(step => ({...step, number: step.number ?? null, kind: step.kind})));
+  const events = [...actions, ...reviewAttendance]
+    .filter(step => step.slot === slotInfo.id && step.at >= lower && step.at <= upper)
     .sort((a, b) => a.at - b.at);
   const tally = Object.fromEntries(Object.keys(kinds).map(kind => [kind, 0]));
   for (const step of events) tally[step.kind]++;

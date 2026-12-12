@@ -74,6 +74,17 @@ function get(url, model) {
       end: parameter(url, 'end'),
     });
   }
+  const review = path.match(/^\/api\/review\/([a-zA-Z0-9]+)(?:\/(history|slots|arrival))?$/u);
+  if (review) {
+    const [, code, mode] = review;
+    if (mode === 'history') return model.reviewHistory(code);
+    if (mode === 'arrival') return model.reviewArrival(code);
+    if (mode === 'slots') return model.reviewWindows(code, {
+      start: parameter(url, 'start'),
+      end: parameter(url, 'end'),
+    });
+    return model.review(code);
+  }
   const options = path.match(/^\/api\/slots\/([a-z]+)$/u);
   if (options) return model.options(options[1], {
     role: url.searchParams.get('role'),
@@ -99,7 +110,7 @@ export function portal(model, directory) {
     try {
       const url = new URL(request.url, 'http://localhost');
       if (request.method === 'POST') {
-        const operation = url.pathname.match(/^\/api\/actions\/([a-z]+)$/u);
+        const operation = url.pathname.match(/^\/api\/actions\/([a-z-]+)$/u);
         must(operation, 'missing', '没有这个办理地址', 404);
         const input = await payload(request);
         const result = model.submit(operation[1], request.headers['x-operation'], input);
@@ -108,6 +119,9 @@ export function portal(model, directory) {
       must(request.method === 'GET', 'method', '此入口仅支持读取', 405);
       if (url.pathname.startsWith('/api/')) {
         if (readReport(url, model, response)) return;
+        const reviewSheet = url.pathname.match(/^\/api\/review\/([a-f0-9]{16})\.txt$/u);
+        if (reviewSheet) return emit(response, 200, 'text/plain; charset=utf-8', model.reviewPrintable(reviewSheet[1]),
+          {'cache-control': 'no-store', 'content-disposition': 'attachment; filename="review-pass.txt"'});
         const downloadable = url.pathname.match(/^\/api\/ticket\/([a-f0-9]{16})\.txt$/u);
         if (downloadable) return emit(response, 200, 'text/plain; charset=utf-8', model.printable(downloadable[1]),
           {'cache-control': 'no-store', 'content-disposition': 'attachment; filename="arrival-pass.txt"'});

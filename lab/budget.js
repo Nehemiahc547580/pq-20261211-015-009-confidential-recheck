@@ -25,7 +25,8 @@ export function budget(manifest) {
   const early = new Set(split.urls);
   const delayed = manifest.split.filter(item => !early.has(item.url));
   const splitSources = delayed.flatMap(item => item.sources);
-  const features = ['calendar', 'ticket', 'history', 'staff', 'report', 'suggestions', 'assist'];
+  const features = ['calendar', 'ticket', 'history', 'staff', 'report', 'suggestions', 'assist',
+    'review', 'reviewslots', 'reviewdesk', 'reviewnav'];
   const missing = features.filter(name => !splitSources.includes('web/' + name + '.js'));
   if (missing.length) throw new Error('应延迟加载的界面进入首屏 ' + missing.join('、'));
   if (split.bytes >= single.bytes * .7) throw new Error('拆包首屏脚本未低于基线七成');

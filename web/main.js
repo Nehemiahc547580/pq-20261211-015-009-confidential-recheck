@@ -43,7 +43,7 @@ async function confirm() {
     if (op.operation === 'advance') await board();
     if (!op.signal.aborted) await op.accept(output);
     show(output.reused ? '已找回原办理结果。' : '办理已确认。');
-    return true;
+    return output;
   } catch (error) {
     if (error instanceof ReplyError && error.status < 500) pending = null;
     if (pending) {
@@ -111,6 +111,24 @@ async function history(key) {
   }
 }
 
+async function reviewScreen(mode, value) {
+  const signal = screenFor();
+  try {
+    const kit = await import('./reviewnav.js');
+    if (signal.aborted) return;
+    kit.start(region, {
+      signal, staff: () => start && staff(),
+      send: (action, input, done = () => undefined) => send(signal, action, input, done),
+    }, mode, value);
+  } catch (error) {
+    if (!signal.aborted) region.textContent = error.message;
+  }
+}
+
+function reviewDesk() {
+  return reviewScreen('desk');
+}
+
 function recover() {
   screenFor();
   const code = el('input', {name: 'key', maxlength: 16, required: true, pattern: '[a-f0-9]{16}', spellcheck: 'false'});
@@ -123,7 +141,7 @@ async function staff() {
   try {
     const kit = await import('./staff.js');
     if (!signal.aborted) await kit.staff(region, start.sites, signal,
-      (operation, data, load) => send(signal, operation, data, load, load), report, assist);
+      (operation, data, load) => send(signal, operation, data, load, load), report, assist, reviewDesk);
   } catch (error) {
     if (!signal.aborted) region.textContent = error.message;
   }
@@ -161,6 +179,7 @@ async function suggestions() {
   }
 }
 
+document.getElementById('review').addEventListener('click', () => reviewScreen('entry'));
 document.getElementById('suggest').addEventListener('click', suggestions);
 document.getElementById('recover').addEventListener('click', recover);
 document.getElementById('staff').addEventListener('click', () => start && staff());

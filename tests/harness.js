@@ -18,7 +18,8 @@ export function operations(desk) {
   const advance = minute => send('advance', {minute});
   const stage = (name, ticket, station = ticket.place.id) =>
     send(name, {key: ticket.key, revision: ticket.revision, station}).ticket;
-  return {book, advance, stage, send};
+  const review = (name, data) => send(name, data).ticket;
+  return {book, advance, stage, send, review};
 }
 
 export async function temp(t) {

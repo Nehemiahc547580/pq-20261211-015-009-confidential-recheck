@@ -182,3 +182,128 @@ test('alternative overview rechecks the preferred position before committing a s
   assert.notEqual(tentative.value.ticket.key, next.value.ticket.key);
   assert.ok(updated.value.result.every(row => !JSON.stringify(row).includes(tentative.value.ticket.key)));
 });
+
+async function settled(client, slot = 'grove-b', role = 'parcel') {
+  const {value: {ticket}} = await client.submit('book', {role, slot});
+  await client.submit('advance', {minute: 479});
+  for (const [op, revision] of [['arrive', 0], ['call', 1], ['finish', 2]]) {
+    await client.submit(op, {key: ticket.key, revision, station: 'grove'});
+  }
+  return ticket;
+}
+
+test('review issue is served only for a settled mobile visit and never appears in public reads or downloads', async t => {
+  const client = await web(t);
+  const source = await settled(client);
+  const issued = await client.submit('review-issue', {key: source.key});
+  assert.equal(issued.status, 201);
+  const pass = issued.value.ticket;
+  assert.equal(pass.kind, 'review');
+  assert.equal(pass.state, 'issued');
+  assert.equal(pass.place.id, 'hall');
+  const legacy = await client.read('/api/ticket/' + source.key);
+  assert.ok(!JSON.stringify(legacy.value).includes(pass.key));
+  const history = await client.read('/api/ticket/' + source.key + '/history');
+  assert.ok(!JSON.stringify(history.value).includes(pass.key));
+  const card = await client.fetchAt('/api/ticket/' + source.key + '.txt');
+  assert.ok(!(await card.text()).includes(pass.key));
+  for (const [path, needle] of [
+    ['/api/report/grove', '复核'], ['/api/report/grove/grove-b', '复核'],
+  ]) {
+    const record = await client.read(path);
+    assert.ok(!JSON.stringify(record.value).includes(needle));
+  }
+  const sheet = await client.fetchAt('/api/report/grove/grove-b.txt');
+  const text = await sheet.text();
+  assert.ok(!text.includes(pass.key));
+  assert.ok(!/复核/u.test(text));
+  const raw = await client.read('/api/review/' + pass.key);
+  assert.equal(raw.value.key, pass.key);
+  const reviewText = await client.fetchAt('/api/review/' + pass.key + '.txt');
+  assert.equal(reviewText.headers.get('content-disposition'), 'attachment; filename="review-pass.txt"');
+  assert.match(await reviewText.text(), new RegExp(pass.key, 'u'));
+});
+
+test('review slots expose only unopened hall shifts with the merged surge and never a closed flow record', async t => {
+  const client = await web(t);
+  const source = await settled(client);
+  const pass = (await client.submit('review-issue', {key: source.key})).value.ticket;
+  const windows = await client.read('/api/review/' + pass.key + '/slots?start=480&end=600');
+  assert.deepEqual(windows.value.windows.map(row => row.id), ['hall-a', 'hall-b', 'hall-c', 'hall-d']);
+  assert.ok(windows.value.windows.every(row => !Object.hasOwn(row, 'booked')));
+  await client.submit('book', {role: 'parcel', slot: 'hall-a'});
+  await client.submit('book', {role: 'parcel', slot: 'hall-a'});
+  const opened = await client.submit('review-book', {key: pass.key, revision: 0, slot: 'hall-a'});
+  assert.equal(opened.status, 201);
+  assert.equal((await client.submit('book', {role: 'parcel', slot: 'hall-a'})).value.code, 'full');
+  const afterAdvance = await client.submit('advance', {minute: 481});
+  assert.equal(afterAdvance.status, 201);
+  const closed = await client.read('/api/review/' + pass.key + '/slots');
+  assert.equal(closed.value.windows.find(row => row.id === 'hall-a').canBook, false);
+  assert.equal(closed.value.windows.find(row => row.id === 'hall-a').reason, 'closed');
+  const review = await client.read('/api/review/' + pass.key);
+  assert.equal(review.value.state, 'booked');
+  assert.equal(review.value.slot, 'hall-a');
+});
+
+test('review void and reissue transfers a not-yet-open hall seat atomically and invalidates the old code', async t => {
+  const client = await web(t);
+  const source = await settled(client);
+  const pass = (await client.submit('review-issue', {key: source.key})).value.ticket;
+  await client.submit('review-book', {key: pass.key, revision: 0, slot: 'hall-c'});
+  const replaced = await client.submit('review-revoke', {key: pass.key});
+  assert.equal(replaced.status, 201);
+  assert.equal(replaced.value.ticket.slot, 'hall-c');
+  assert.equal(replaced.value.ticket.state, 'booked');
+  assert.notEqual(replaced.value.ticket.key, pass.key);
+  const old = await client.read('/api/review/' + pass.key);
+  assert.equal(old.value.state, 'void');
+  const reg = await client.read('/api/report/hall');
+  assert.equal(reg.value.slots.find(row => row.id === 'hall-c').booked, 1);
+  const attempt = await client.submit('review-book', {key: pass.key, revision: 2, slot: 'hall-b'});
+  assert.equal(attempt.status, 409);
+  assert.equal(attempt.value.code, 'already_arrived');
+  assert.equal((await client.read('/api/review/' + pass.key + '/arrival')).value.arrival.allowed, false);
+});
+
+test('review queue arrival keeps ordinary numbering, regains a green call slot and hides the code in the sheet', async t => {
+  const client = await web(t);
+  const first = (await client.submit('book', {role: 'parcel', slot: 'hall-c'})).value.ticket;
+  const second = (await client.submit('book', {role: 'parcel', slot: 'hall-c'})).value.ticket;
+  const source = await settled(client);
+  const pass = (await client.submit('review-issue', {key: source.key})).value.ticket;
+  await client.submit('review-book', {key: pass.key, revision: 0, slot: 'hall-c'});
+  await client.submit('advance', {minute: 531});
+  const firstIn = await client.submit('arrive', {key: first.key, revision: 0, station: 'hall'});
+  const secondIn = await client.submit('arrive', {key: second.key, revision: 0, station: 'hall'});
+  assert.equal(firstIn.value.ticket.number, 1);
+  assert.equal(secondIn.value.ticket.number, 2);
+  const passIn = await client.submit('review-arrive', {key: pass.key, revision: 1, station: 'hall'});
+  assert.equal(passIn.value.ticket.number, 3);
+  const desk = await client.read('/api/desk/hall');
+  assert.deepEqual(desk.value.waiting.map(row => row.number), [1, 3, 2]);
+  await client.submit('call', {key: first.key, revision: 1, station: 'hall'});
+  await client.submit('finish', {key: first.key, revision: 2, station: 'hall'});
+  const blocked = await client.submit('call', {key: second.key, revision: 1, station: 'hall'});
+  assert.equal(blocked.value.code, 'queue_order');
+  await client.submit('review-call', {key: pass.key, revision: 2, station: 'hall'});
+  await client.submit('review-finish', {key: pass.key, revision: 3, station: 'hall'});
+  assert.equal((await client.read('/api/review/' + pass.key)).value.state, 'served');
+  const sheet = await client.fetchAt('/api/report/hall/hall-c.txt?from=530');
+  const text = await sheet.text();
+  assert.ok(!text.includes(pass.key));
+  assert.ok(!/复核/u.test(text));
+  assert.match(text, /^签到 3$/mu);
+});
+
+test('a review code cannot be opened through the legacy ticket entry and vice versa', async t => {
+  const client = await web(t);
+  const source = await settled(client);
+  const pass = (await client.submit('review-issue', {key: source.key})).value.ticket;
+  for (const path of ['/api/ticket/' + pass.key, '/api/ticket/' + pass.key + '/history',
+    '/api/ticket/' + pass.key + '/arrival', '/api/ticket/' + pass.key + '.txt']) {
+    assert.equal((await client.fetchAt(path)).status, 404, path);
+  }
+  assert.equal((await client.read('/api/review/' + source.key)).value.code, 'not_found');
+  assert.equal((await client.fetchAt('/api/review/' + source.key + '.txt')).status, 404);
+});
